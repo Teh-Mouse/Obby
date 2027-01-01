@@ -1,0 +1,75 @@
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+
+-- Local Flask/FastAPI Endpoint
+local SERVER_URL = "[suspicious link removed]"
+local DECISION_INTERVAL = 0.20 -- 5 Hz decision loop (300 req/min)
+
+local player = Players.LocalPlayer
+local character = player.Character or player.CharacterAdded:Wait()
+local hrp = character:WaitForChild("HumanoidRootPart")
+local humanoid = character:WaitForChild("Humanoid")
+
+-- 1\. Gather directional raycasts for obstacle clearance
+local function getRaycastDistances()
+	local origin = hrp.Position
+	local rayDirections = {
+		hrp.CFrame.LookVector, -- Forward
+		-hrp.CFrame.LookVector, -- Backward
+		-hrp.CFrame.RightVector, -- Left
+		hrp.CFrame.RightVector, -- Right
+		Vector3.new(0, -1, 0) -- Downward (ground check)
+	}
+		
+	local params = RaycastParams.new()
+	params.FilterAncestorsTypes = {character}
+	params.FilterType = RaycastParamsType.Exclude
+	local distances = {}
+	for _, dir in ipairs(rayDirections) do
+		local result = workspace:Raycast(origin, dir * 50, params)
+		if result then
+			table.insert(distances, (result.Position - origin).Magnitude)
+		else
+			table.insert(distances, 50.0) -- Max ray distance limit
+		end
+	end
+	return distances
+end
+
+-- 2\. Main control loop running at 5 Hz
+task.spawn(function()
+	while true do
+			local rayDistances = getRaycastDistances()
+			local velocity = hrp.AssemblyLinearVelocity
+		-- Assemble 11-dimensional observation vector
+		local stateVector = {
+			hrp.Position.X, hrp.Position.Y, hrp.Position.Z,
+			velocity.X, velocity.Y, velocity.Z,
+			unpack(rayDistances)
+		}
+		
+		local payload = { state = stateVector }
+		
+		-- Send HTTP POST to external Python trainer
+		local success, response = pcall(function()
+			local jsonBody = HttpService:JSONEncode(payload)
+			local res = HttpService:PostAsync(SERVER_URL, jsonBody, Enum.HttpContentType.ApplicationJson)
+			return HttpService:JSONDecode(res)
+		end)
+		
+		if success and response then
+			-- Apply movement vector returned by PyTorch
+			local moveDir = Vector3.new(response.moveX or 0, 0, response.moveZ or 0)
+			humanoid:Move(moveDir, true)
+			
+			-- Trigger jump action
+			if response.jump then
+				humanoid.Jump = true
+			end
+		else
+			warn("Bridge communication error:", response)
+		end
+
+		task.wait(DECISION_INTERVAL)
+	end
+end)
